@@ -1,0 +1,51 @@
+{
+  "name": "velocity",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "High-speed multi-network download manager built with Tauri and Rust",
+  "scripts": {
+    "dev:web": "vite --port 5173",
+    "build:web": "vite build",
+    "dev": "tauri dev",
+    "build": "npm run typecheck && tauri build",
+    "build:bin": "npm run typecheck && npm run build:web && cargo build --manifest-path src-tauri/Cargo.toml --release",
+    "build:extension": "node extension/build.mjs",
+    "typecheck:web": "tsc --noEmit -p tsconfig.web.json",
+    "typecheck:extension": "tsc --noEmit -p extension/tsconfig.json",
+    "typecheck": "npm run typecheck:web && npm run typecheck:extension",
+    "format": "prettier --write src extension",
+    "format:check": "prettier --check src extension"
+  },
+  "dependencies": {
+    "@base-ui/react": "^1.8.0",
+    "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/plugin-clipboard-manager": "^2.3.2",
+    "@tauri-apps/plugin-deep-link": "^2.4.7",
+    "@tauri-apps/plugin-dialog": "^2.6.0",
+    "@tauri-apps/plugin-notification": "^2.3.3",
+    "@tauri-apps/plugin-opener": "^2.5.3",
+    "class-variance-authority": "^0.7.1",
+    "cn": "^0.3.0",
+    "date-fns": "^4.4.0",
+    "i18next": "^27.2.9",
+    "lucide-react": "^1.47.0",
+    "react": "^19.2.1",
+    "react-day-picker": "^10.0.2",
+    "react-dom": "^19.2.1",
+    "react-i18next": "^18.0.3",
+    "zustand": "^5.0.15"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.3",
+    "@tauri-apps/cli": "^2.13.1",
+    "@types/chrome": "^0.3.4",
+    "@types/react": "^19.2.7",
+    "@types/react-dom": "^19.2.3",
+    "@vitejs/plugin-react": "^5.1.1",
+    "prettier": "^3.7.4",
+    "tailwindcss": "^4.3.3",
+    "typescript": "^5.9.3",
+    "vite": "^7.2.6"
+  }
+}
