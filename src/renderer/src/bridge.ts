@@ -201,8 +201,8 @@ export async function initVelocityBridge(): Promise<VelocityApi> {
     checkForUpdates: async () => {
       await invoke('check_for_updates')
     },
-    downloadUpdate: () => invoke<void>('install_update'),
-    restartToUpdate: () => invoke<void>('install_update'),
+    downloadUpdate: () => invoke<void>('download_update'),
+    restartToUpdate: () => invoke<void>('restart_to_update'),
     onDownloadUpdated: (cb) =>
       subscribe<DownloadUpdate | DownloadUpdate[]>('downloads:update', (payload) => {
         if (Array.isArray(payload)) {

@@ -4,6 +4,7 @@ pub mod download;
 pub mod error;
 pub mod network;
 pub mod open_links;
+pub mod runtime;
 pub mod settings;
 pub mod types;
 
@@ -37,6 +38,8 @@ struct AppState {
     manager: Arc<DownloadManager>,
     exiting: AtomicBool,
     update_state: Mutex<UpdateState>,
+    update_url: Mutex<Option<String>>,
+    downloaded_installer: Mutex<Option<PathBuf>>,
 }
 
 struct TauriEvents {
@@ -697,6 +700,180 @@ async fn list_telegram_media(
     state.manager.telegram.list_media(offset_id).await
 }
 
+fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let core = trimmed.split(['-', '+']).next().unwrap_or(trimmed);
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    Some((major, minor, patch))
+}
+
+async fn https_get_bytes(raw_url: &str, accept: &str) -> VResult<(http::StatusCode, Vec<u8>)> {
+    use http_body_util::BodyExt;
+    use hyper::{Request, client::conn::http1};
+    use hyper_util::rt::TokioIo;
+    use tokio::net::TcpStream;
+
+    let mut current = url::Url::parse(raw_url)
+        .map_err(|e| VelocityError::Message(format!("Invalid update URL: {e}")))?;
+
+    for _ in 0..5 {
+        let tls = current.scheme().eq_ignore_ascii_case("https");
+        let host = current
+            .host_str()
+            .ok_or_else(|| VelocityError::Message("Missing host in update URL".into()))?
+            .to_string();
+        let port = current
+            .port_or_known_default()
+            .unwrap_or(if tls { 443 } else { 80 });
+        let tcp = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            TcpStream::connect((host.as_str(), port)),
+        )
+        .await
+        .map_err(|_| VelocityError::Message("Update check timed out".into()))?
+        .map_err(|e| VelocityError::Message(format!("Could not connect to update server: {e}")))?;
+
+        let stream: crate::network::proxy_tunnel::BoxStream = if tls {
+            crate::network::proxy_tunnel::wrap_tls(Box::new(tcp), &host).await?
+        } else {
+            Box::new(tcp)
+        };
+        let (mut sender, conn) = http1::handshake(TokioIo::new(stream))
+            .await
+            .map_err(|e| VelocityError::Message(format!("Update TLS/HTTP handshake failed: {e}")))?;
+        crate::runtime::spawn(async move {
+            let _ = conn.await;
+        });
+        let path_q = match current.query() {
+            Some(q) => format!("{}?{q}", current.path()),
+            None => current.path().to_string(),
+        };
+        let host_hdr = if (tls && port == 443) || (!tls && port == 80) {
+            host.clone()
+        } else {
+            format!("{host}:{port}")
+        };
+        let req = Request::builder()
+            .method("GET")
+            .uri(if path_q.is_empty() { "/" } else { &path_q })
+            .header("Host", host_hdr)
+            .header("User-Agent", concat!("velocity/", env!("CARGO_PKG_VERSION")))
+            .header("Accept", accept)
+            .body(http_body_util::Empty::<bytes::Bytes>::new())
+            .map_err(|e| VelocityError::Message(format!("Failed to build request: {e}")))?;
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            sender.send_request(req),
+        )
+        .await
+        .map_err(|_| VelocityError::Message("Update response timed out".into()))?
+        .map_err(|e| VelocityError::Message(format!("Update request failed: {e}")))?;
+
+        if resp.status().is_redirection()
+            && let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok())
+        {
+            current = current
+                .join(loc.trim())
+                .map_err(|e| VelocityError::Message(format!("Invalid redirect URL: {e}")))?;
+            continue;
+        }
+        let status = resp.status();
+        let body = resp
+            .into_body()
+            .collect()
+            .await
+            .map_err(|e| VelocityError::Message(format!("Failed to read update body: {e}")))?
+            .to_bytes()
+            .to_vec();
+        return Ok((status, body));
+    }
+    Err(VelocityError::Message("Too many update redirects".into()))
+}
+
+#[derive(serde::Deserialize)]
+struct GithubAsset {
+    name: String,
+    browser_download_url: String,
+}
+
+#[derive(serde::Deserialize)]
+struct GithubRelease {
+    tag_name: String,
+    html_url: String,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    assets: Vec<GithubAsset>,
+}
+
+async fn run_update_check(app: &AppHandle, state: &Arc<AppState>) -> VResult<UpdateState> {
+    let auto_update = {
+        let mut g = state.update_state.lock().unwrap();
+        if matches!(
+            g.status,
+            UpdateStatus::Checking | UpdateStatus::Downloading | UpdateStatus::Ready
+        ) {
+            return Ok(g.clone());
+        }
+        g.status = UpdateStatus::Checking;
+        let snapshot = g.clone();
+        let _ = app.emit("updates:state", &snapshot);
+        g.auto_update
+    };
+
+    let res = https_get_bytes(
+        "https://api.github.com/repos/smithcooks/velocity/releases/latest",
+        "application/vnd.github+json",
+    )
+    .await;
+
+    let current = parse_semver(env!("CARGO_PKG_VERSION")).unwrap_or((1, 0, 0));
+    let mut next = UpdateState {
+        status: UpdateStatus::Idle,
+        auto_update,
+        version: None,
+        percent: None,
+    };
+
+    match res {
+        Ok((status, body)) if status.is_success() => {
+            if let Ok(rel) = serde_json::from_slice::<GithubRelease>(&body)
+                && !rel.prerelease
+                && let Some(remote_ver) = parse_semver(&rel.tag_name)
+                && remote_ver > current
+            {
+                let asset_url = rel
+                    .assets
+                    .iter()
+                    .find(|a| a.name.to_ascii_lowercase().ends_with("-setup.exe"))
+                    .or_else(|| {
+                        rel.assets
+                            .iter()
+                            .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
+                    })
+                    .map(|a| a.browser_download_url.clone())
+                    .unwrap_or(rel.html_url);
+                *state.update_url.lock().unwrap() = Some(asset_url);
+                next.status = UpdateStatus::Available;
+                next.version = Some(rel.tag_name.trim_start_matches(['v', 'V']).to_string());
+            }
+        }
+        Ok((status, _)) if status == http::StatusCode::NOT_FOUND => {
+            // Repository exists cleanly without a published release tag yet -> treat as up to date.
+        }
+        _ => {
+            // Offline or transient rate limit keeps UI cleanly idle unless a version was already known.
+        }
+    }
+
+    *state.update_state.lock().unwrap() = next.clone();
+    let _ = app.emit("updates:state", &next);
+    Ok(next)
+}
+
 #[tauri::command]
 fn get_update_state(state: State<'_, Arc<AppState>>) -> UpdateState {
     state.update_state.lock().unwrap().clone()
@@ -707,20 +884,64 @@ async fn check_for_updates(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> VResult<UpdateState> {
-    {
-        let mut g = state.update_state.lock().unwrap();
-        g.status = UpdateStatus::Checking;
-        let _ = app.emit("updates:state", g.clone());
-    }
-    let next = UpdateState {
-        status: UpdateStatus::Idle,
-        auto_update: state.update_state.lock().unwrap().auto_update,
-        version: None,
-        percent: None,
+    run_update_check(&app, state.inner()).await
+}
+
+#[tauri::command]
+async fn download_update(app: AppHandle, state: State<'_, Arc<AppState>>) -> VResult<()> {
+    let url = state.update_url.lock().unwrap().clone();
+    let Some(asset_url) = url else {
+        return install_update(app);
     };
-    *state.update_state.lock().unwrap() = next.clone();
-    let _ = app.emit("updates:state", &next);
-    Ok(next)
+    if !asset_url.to_ascii_lowercase().ends_with(".exe") {
+        let _ = app.opener().open_url(&asset_url, None::<&str>);
+        return Ok(());
+    }
+    let version = {
+        let mut g = state.update_state.lock().unwrap();
+        g.status = UpdateStatus::Downloading;
+        g.percent = Some(0);
+        let _ = app.emit("updates:state", g.clone());
+        g.version.clone()
+    };
+    match https_get_bytes(&asset_url, "application/octet-stream").await {
+        Ok((status, bytes)) if status.is_success() && !bytes.is_empty() => {
+            let dest = std::env::temp_dir().join("velocity-update-setup.exe");
+            std::fs::write(&dest, &bytes)
+                .map_err(|e| VelocityError::Message(format!("Failed to write update: {e}")))?;
+            *state.downloaded_installer.lock().unwrap() = Some(dest);
+            let mut g = state.update_state.lock().unwrap();
+            g.status = UpdateStatus::Ready;
+            g.percent = Some(100);
+            g.version = version;
+            let _ = app.emit("updates:state", g.clone());
+            Ok(())
+        }
+        _ => {
+            let mut g = state.update_state.lock().unwrap();
+            g.status = UpdateStatus::Error;
+            g.percent = None;
+            let _ = app.emit("updates:state", g.clone());
+            Err(VelocityError::Message("Failed to download update installer".into()))
+        }
+    }
+}
+
+#[tauri::command]
+fn restart_to_update(app: AppHandle, state: State<'_, Arc<AppState>>) -> VResult<()> {
+    let installer = state.downloaded_installer.lock().unwrap().clone();
+    if let Some(path) = installer
+        && path.is_file()
+    {
+        std::process::Command::new(&path)
+            .spawn()
+            .map_err(|e| VelocityError::Message(format!("Could not start installer: {e}")))?;
+        state.exiting.store(true, Ordering::SeqCst);
+        state.manager.suspend_all();
+        app.exit(0);
+        return Ok(());
+    }
+    install_update(app)
 }
 
 #[tauri::command]
@@ -767,6 +988,7 @@ fn window_close(app: AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let _rt_guard = crate::runtime::handle().enter();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -805,10 +1027,20 @@ pub fn run() {
                     version: None,
                     percent: None,
                 }),
+                update_url: Mutex::new(None),
+                downloaded_installer: Mutex::new(None),
             });
             app.manage(app_state.clone());
 
             browser_bridge::start_browser_bridge(manager.clone());
+
+            if auto_upd {
+                let app_upd = app.handle().clone();
+                let st_upd = app_state.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = run_update_check(&app_upd, &st_upd).await;
+                });
+            }
 
             // Check deep link URLs on initial launch
             if let Ok(Some(urls)) = app.deep_link().get_current() {
@@ -973,6 +1205,8 @@ pub fn run() {
             list_telegram_media,
             get_update_state,
             check_for_updates,
+            download_update,
+            restart_to_update,
             install_update,
             window_minimize,
             window_toggle_maximize,

@@ -69,7 +69,18 @@ impl LinkInbox {
 pub fn accepted_link(candidate: &str) -> Option<String> {
     let trimmed = candidate.trim();
     let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("magnet:?") || lower.starts_with("velocity://") {
+    if lower.starts_with("velocity://") {
+        if let Ok(parsed) = url::Url::parse(trimmed)
+            && let Some(target) = parsed
+                .query_pairs()
+                .find(|(k, _)| k == "url" || k == "link")
+                .map(|(_, v)| v.into_owned())
+        {
+            return accepted_link(&target);
+        }
+        return None;
+    }
+    if lower.starts_with("magnet:?") {
         return Some(trimmed.to_string());
     }
     if lower.starts_with("http://") || lower.starts_with("https://") {
@@ -87,6 +98,10 @@ pub fn accepted_link(candidate: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+pub fn is_velocity_wake_uri(candidate: &str) -> bool {
+    candidate.trim().to_ascii_lowercase().starts_with("velocity://")
 }
 
 pub fn link_from_args(args: &[String]) -> Option<String> {

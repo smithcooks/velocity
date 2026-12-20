@@ -156,7 +156,7 @@ impl NetworkMonitor {
         });
 
         let mon_weak = Arc::downgrade(&monitor);
-        let handle = tokio::spawn(async move {
+        let handle = crate::runtime::spawn(async move {
             let mut last_sig = interfaces_signature(&initial);
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -165,7 +165,7 @@ impl NetworkMonitor {
                 let Some(mon) = mon_weak.upgrade() else {
                     break;
                 };
-                let next = tokio::task::spawn_blocking(list_network_interfaces)
+                let next = crate::runtime::spawn_blocking(list_network_interfaces)
                     .await
                     .unwrap_or_default();
                 let next_sig = interfaces_signature(&next);

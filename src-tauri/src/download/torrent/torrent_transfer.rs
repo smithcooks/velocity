@@ -198,6 +198,7 @@ struct Inner {
     last_downloaded: u64,
     last_uploaded: u64,
     last_tick_ms: i64,
+    peer_prev: HashMap<String, (u64, u64, i64)>,
     custom_trackers: Vec<String>,
     run_id: u64,
     seq: u64,
@@ -248,6 +249,7 @@ impl TorrentTransfer {
                 last_downloaded: 0,
                 last_uploaded: 0,
                 last_tick_ms: now,
+                peer_prev: HashMap::new(),
                 custom_trackers,
                 run_id: 0,
                 seq: 1,
@@ -407,7 +409,7 @@ impl TorrentTransfer {
         };
 
         let me = self.clone();
-        tokio::spawn(async move {
+        crate::runtime::spawn(async move {
             if let (Some(sess), Some(handle)) = (existing_sess, existing_handle) {
                 if let Err(e) = sess.unpause(&handle).await {
                     me.fail_terminal(&format!("Could not resume torrent: {e}"));
@@ -642,6 +644,7 @@ impl TorrentTransfer {
 
             // Update peer telemetry
             if let Some(ps) = peer_snap {
+                let mut next_prev = HashMap::with_capacity(ps.peers.len());
                 let mut peers_vec = Vec::with_capacity(ps.peers.len());
                 for (idx, (addr, p)) in ps.peers.into_iter().enumerate() {
                     if p.state != "live" && p.counters.fetched_bytes == 0 {
@@ -649,6 +652,17 @@ impl TorrentTransfer {
                     }
                     let dl_bytes = p.counters.fetched_bytes;
                     let ul_bytes = p.counters.uploaded_bytes;
+                    let (dl_spd, ul_spd) = match g.peer_prev.get(&addr) {
+                        Some(&(prev_dl, prev_ul, prev_ms)) if now > prev_ms => {
+                            let dt = ((now - prev_ms) as f64) / 1000.0;
+                            (
+                                (dl_bytes.saturating_sub(prev_dl) as f64) / dt,
+                                (ul_bytes.saturating_sub(prev_ul) as f64) / dt,
+                            )
+                        }
+                        _ => (0.0, 0.0),
+                    };
+                    next_prev.insert(addr.clone(), (dl_bytes, ul_bytes, now));
                     peers_vec.push(TorrentPeerState {
                         id: (idx + 1) as u32,
                         interface_id: active_id.clone(),
@@ -659,11 +673,12 @@ impl TorrentTransfer {
                         },
                         client: p.client_name.or(Some(addr)),
                         bytes_downloaded: dl_bytes,
-                        speed_bytes_per_sec: 0.0,
+                        speed_bytes_per_sec: dl_spd,
                         bytes_uploaded: ul_bytes,
-                        upload_speed_bytes_per_sec: 0.0,
+                        upload_speed_bytes_per_sec: ul_spd,
                     });
                 }
+                g.peer_prev = next_prev;
                 g.header.peak_peers = g.header.peak_peers.max(peers_vec.len());
                 g.header.peers = peers_vec;
             }
@@ -800,7 +815,7 @@ impl TorrentTransfer {
             (g.header.id.clone(), g.session.take())
         };
         if let Some(s) = sess {
-            tokio::spawn(async move {
+            crate::runtime::spawn(async move {
                 s.stop().await;
             });
         }
@@ -840,7 +855,7 @@ impl TransferController for TorrentTransfer {
             (g.header.id.clone(), g.session.clone(), g.handle.clone())
         };
         if let (Some(sess), Some(h)) = (sess, handle) {
-            tokio::spawn(async move {
+            crate::runtime::spawn(async move {
                 let _ = sess.pause(&h).await;
             });
         }
@@ -865,7 +880,7 @@ impl TransferController for TorrentTransfer {
         };
         let meta = self.meta_path.clone();
         let staging = staging_path_for(&self.destination_path);
-        tokio::spawn(async move {
+        crate::runtime::spawn(async move {
             if let Some(s) = sess {
                 if let Some(h) = handle {
                     let _ = s.delete(TorrentIdOrHash::Id(h.id()), true).await;
@@ -885,6 +900,12 @@ impl TransferController for TorrentTransfer {
             let acc = g.header.total_paused_ms.unwrap_or(0);
             g.header.total_paused_ms = Some(acc + (now - paused).max(0));
         }
+    }
+
+    fn set_queued_at(&self, queued_at: Option<i64>) {
+        let mut g = self.inner.lock().unwrap();
+        g.header.queued_at = queued_at;
+        g.seq += 1;
     }
 
     fn set_networks(&self, networks: Vec<DownloadNetwork>) {

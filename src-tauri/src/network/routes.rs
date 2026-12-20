@@ -332,7 +332,7 @@ impl StreamConnection {
             let (s, conn) = http1::handshake(TokioIo::new(stream))
                 .await
                 .map_err(|e| VelocityError::Message(format!("HTTP handshake failed: {e}")))?;
-            tokio::spawn(async move {
+            crate::runtime::spawn(async move {
                 let _ = conn.await;
             });
             sender = Some(s);
@@ -378,7 +378,7 @@ impl StreamConnection {
                 let (mut s2, conn) = http1::handshake(TokioIo::new(stream))
                     .await
                     .map_err(|e| VelocityError::Message(format!("HTTP handshake failed: {e}")))?;
-                tokio::spawn(async move {
+                crate::runtime::spawn(async move {
                     let _ = conn.await;
                 });
                 let mut builder2 = Request::builder()

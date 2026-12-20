@@ -4,7 +4,7 @@
 
 ## Highlights
 
-- **Tiny Footprint**: Native Rust + Tauri v2 release executable is **12.48 MB** (`velocity.exe`, plus `WebView2Loader.dll` at 161 KB on GNU builds) using the OS built-in WebView2 runtime instead of bundling Electron/Chromium (~200+ MB).
+- **Tiny Footprint**: Native Rust + Tauri v2 release executable is **12.78 MiB** (`velocity.exe`, plus `WebView2Loader.dll` at 157 KiB on GNU builds) and the standalone NSIS setup installer is **4.28 MiB** (`Velocity_1.0.0_x64-setup.exe`), using the OS built-in WebView2 runtime instead of bundling Electron/Chromium (~200+ MB).
 - **Multi-Network HTTP/HTTPS Acceleration**: Strips HTTP/HTTPS transfers across multiple network interfaces (Wi-Fi, Ethernet, cellular/tethered adapters) with socket binding (`IP_UNICAST_IF` / `IPV6_UNICAST_IF`), adaptive stream scaling, dynamic block splitting, stalled-block hedging, bandwidth limits, and download scheduling.
 - **BitTorrent & Magnet Links**: Powered by `librqbit` with DHT, customizable trackers, selective file downloading, piece progress mapping, and peer telemetry.
 - **Usenet (NZB / NNTP)**: Native async NNTP/TLS client, multi-connection primary + backup servers, yEnc decoding + CRC32 verification, PAR2 ordering, and post-processing cleanup.
@@ -17,8 +17,9 @@
 | Metric | Original Electron App | Velocity (Rust + Tauri v2) |
 | --- | --- | --- |
 | Desktop Runtime Model | Bundled Electron + Chromium | Native binary + OS WebView2 runtime |
-| Source Footprint (excl. dependencies/build artifacts) | 4.36 MB (4,572,730 B) | 1.99 MB (2,085,739 B) |
-| Release Executable (`velocity.exe`) | ~200+ MB distribution | **12.48 MB** (13,087,232 B) |
+| Source Footprint (excl. dependencies/build artifacts) | 4.36 MiB (4,572,730 B) | 2.03 MiB (~2.13 MB) |
+| Release Executable (`velocity.exe`) | ~200+ MB distribution | **12.78 MiB** (13,400,576 B) |
+| Windows Installer (`Velocity_1.0.0_x64-setup.exe`) | ~70–100+ MB setup | **4.28 MiB** (4,492,551 B) |
 
 Size optimizations configured in `src-tauri/Cargo.toml`:
 - `opt-level = "z"`, `lto = "thin"`, `codegen-units = 1`, `panic = "abort"`, and `strip = "symbols"` for release builds.
@@ -73,8 +74,9 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 # Launch desktop app in development mode
 npm run dev
 
-# Build optimized standalone release binary (~12.5 MB)
+# Build optimized release binary (~12.8 MiB) or NSIS setup installer (~4.3 MiB)
 npm run build:bin
+npx tauri build --bundles nsis
 ```
 
 > **Windows GNU note**: If your project directory path contains spaces, `windres` (from `w64devkit`) may split paths passed via `OUT_DIR`. Set `CARGO_TARGET_DIR` to a space-free path (for example `set CARGO_TARGET_DIR=%LOCALAPPDATA%\velocity-target`) before invoking Cargo or Tauri builds.

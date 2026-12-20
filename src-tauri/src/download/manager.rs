@@ -26,7 +26,7 @@ use crate::download::transfer::{DownloadHost, TransferController, now_ms};
 use crate::error::{VResult, VelocityError};
 use crate::network::interfaces::{NetworkMonitor, list_network_interfaces};
 use crate::network::limits::Limits;
-use crate::open_links::{LinkInbox, Offer, accepted_link};
+use crate::open_links::{LinkInbox, Offer, accepted_link, is_velocity_wake_uri};
 use crate::settings::{SettingsStore, can_seal_passwords, default_theme_source};
 use crate::types::{
     AppSettings, BrowserContext, DOWNLOADS_AT_ONCE_DEFAULT, DEFAULT_SLOW_MODE_SPEED,
@@ -105,6 +105,19 @@ impl ActiveTransfer {
 
     pub fn wake_networks(&self, ids: &[String]) {
         self.as_controller().wake_networks(ids);
+    }
+
+    pub fn set_queued_at(&self, queued_at: Option<i64>) {
+        self.as_controller().set_queued_at(queued_at);
+    }
+
+    pub fn queued_at(&self) -> Option<i64> {
+        match self.header() {
+            DownloadStateHeader::Http(h) => h.queued_at.or(Some(h.started_at)),
+            DownloadStateHeader::Torrent(h) => h.queued_at.or(Some(h.started_at)),
+            DownloadStateHeader::Telegram(h) => h.queued_at.or(Some(h.started_at)),
+            DownloadStateHeader::Nzb(h) => h.queued_at.or(Some(h.started_at)),
+        }
     }
 
     pub fn status(&self) -> DownloadStatus {
@@ -251,7 +264,7 @@ impl DownloadManager {
                 .collect()
         };
         let path = self.active_file_path();
-        tokio::task::spawn_blocking(move || {
+        crate::runtime::spawn_blocking(move || {
             let _ = write_compressed_json(&path, &entries);
         });
     }
@@ -385,7 +398,7 @@ impl DownloadManager {
     fn spawn_background_loops(self: &Arc<Self>) {
         // Throttled UI update dispatcher (~100ms coalesce window)
         let me = self.clone();
-        tokio::spawn(async move {
+        crate::runtime::spawn(async move {
             loop {
                 me.emit_notify.notified().await;
                 tokio::time::sleep(std::time::Duration::from_millis(85)).await;
@@ -398,7 +411,7 @@ impl DownloadManager {
 
         // Download schedule window monitor (ticks every 15s)
         let me_sched = self.clone();
-        tokio::spawn(async move {
+        crate::runtime::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
@@ -530,6 +543,54 @@ impl DownloadManager {
             }
         }
         out
+    }
+
+    pub async fn probe_for_bridge(
+        &self,
+        url: &str,
+        browser: Option<&BrowserContext>,
+    ) -> VResult<ProbeResult> {
+        let ifaces = self.networks.list();
+        let proxies = self.enabled_proxies();
+        probe_url(url, &ifaces, &proxies, browser).await
+    }
+
+    pub fn failed_resume_hint(&self, probe: &ProbeResult) -> Option<LinkResumeHint> {
+        let (final_url, req_url, total) = match probe {
+            ProbeResult::Http {
+                final_url,
+                requested_url,
+                total_bytes,
+                ..
+            } => (final_url.as_str(), requested_url.as_str(), *total_bytes),
+            _ => return None,
+        };
+        let g = self.state.lock().unwrap();
+        g.order
+            .iter()
+            .filter_map(|id| g.transfers.get(id))
+            .find_map(|tr| {
+                if let DownloadStateHeader::Http(h) = tr.header()
+                    && matches!(h.status, DownloadStatus::Error | DownloadStatus::Paused)
+                    && (h.url == final_url
+                        || h.url == req_url
+                        || h.requested_url.as_deref() == Some(req_url)
+                        || (total.is_some()
+                            && Some(h.total_bytes) == total
+                            && total != Some(0)
+                            && h.file_name == match probe {
+                                ProbeResult::Http { suggested_file_name, .. } => suggested_file_name,
+                                _ => "",
+                            }))
+                {
+                    Some(LinkResumeHint {
+                        id: h.id,
+                        file_name: h.file_name,
+                    })
+                } else {
+                    None
+                }
+            })
     }
 
     pub async fn probe_url_with_context(&self, url: &str) -> VResult<ProbeResult> {
@@ -1084,39 +1145,76 @@ impl DownloadManager {
     }
 
     pub fn start_next(&self, id: &str) {
-        let tr = {
-            let mut g = self.state.lock().unwrap();
-            let tr = g.transfers.get(id).cloned();
-            if tr.is_some() {
-                g.order.retain(|x| x != id);
-                g.order.push(id.to_string());
-            }
-            tr
+        let queued: Vec<ActiveTransfer> = {
+            let g = self.state.lock().unwrap();
+            g.order
+                .iter()
+                .filter_map(|x| g.transfers.get(x))
+                .filter(|t| t.status() == DownloadStatus::Queued)
+                .cloned()
+                .collect()
         };
-        if let Some(t) = tr {
-            t.resume_fields();
-            self.start_transfer(&t);
+        let min_q = queued
+            .iter()
+            .filter_map(ActiveTransfer::queued_at)
+            .min()
+            .unwrap_or_else(now_ms);
+        let tr = self.state.lock().unwrap().transfers.get(id).cloned();
+        if let Some(t) = tr
+            && t.status() == DownloadStatus::Queued
+        {
+            t.set_queued_at(Some(min_q.saturating_sub(1)));
+            self.enforce_schedule_and_queue();
             self.save_active_list();
             self.emit_notify.notify_one();
         }
     }
 
     pub fn move_in_queue(&self, id: &str, delta: i32) {
-        let mut g = self.state.lock().unwrap();
-        if let Some(pos) = g.order.iter().position(|x| x == id) {
-            // Note: UI renders newest/top first (`order[0]` is top of list, queue pops from `.rev()`)
-            let len = g.order.len();
-            let next = if delta < 0 {
-                pos.saturating_add(1).min(len - 1)
-            } else {
-                pos.saturating_sub(1)
+        if delta != -1 && delta != 1 {
+            return;
+        }
+        let mut queued: Vec<ActiveTransfer> = {
+            let g = self.state.lock().unwrap();
+            g.order
+                .iter()
+                .filter_map(|x| g.transfers.get(x))
+                .filter(|t| t.status() == DownloadStatus::Queued)
+                .cloned()
+                .collect()
+        };
+        queued.sort_by(|a, b| a.queued_at().cmp(&b.queued_at()).then_with(|| a.id().cmp(&b.id())));
+        let Some(pos) = queued.iter().position(|t| t.id() == id) else {
+            return;
+        };
+        let target_pos = if delta < 0 {
+            let Some(p) = pos.checked_sub(1) else {
+                return;
             };
-            if next != pos {
-                let item = g.order.remove(pos);
-                g.order.insert(next, item);
+            p
+        } else if pos + 1 < queued.len() {
+            pos + 1
+        } else {
+            return;
+        };
+        // Ensure distinct monotonic timestamps if two items shared the exact same millisecond
+        let mut times: Vec<i64> = queued
+            .iter()
+            .enumerate()
+            .map(|(i, t)| t.queued_at().unwrap_or(now_ms() + i as i64))
+            .collect();
+        for i in 1..times.len() {
+            if times[i] <= times[i - 1] {
+                times[i] = times[i - 1] + 1;
             }
         }
-        drop(g);
+        queued[pos].set_queued_at(Some(times[target_pos]));
+        queued[target_pos].set_queued_at(Some(times[pos]));
+        for (i, item) in queued.iter().enumerate() {
+            if i != pos && i != target_pos {
+                item.set_queued_at(Some(times[i]));
+            }
+        }
         self.save_active_list();
         self.emit_notify.notify_one();
     }
@@ -1419,6 +1517,7 @@ impl DownloadManager {
                 }
             }
 
+            queued_list.sort_by(|a, b| a.queued_at().cmp(&b.queued_at()).then_with(|| a.id().cmp(&b.id())));
             let mut start_list = Vec::new();
             for tr in queued_list {
                 if active >= max_concurrent {
@@ -1573,6 +1672,47 @@ impl DownloadManager {
         Ok(())
     }
 
+    pub fn offer_prepared_link(&self, mut offer: Offer) {
+        if let Some(ref b) = offer.browser
+            && let Some(clean) = validate_browser_context(b)
+        {
+            self.state
+                .lock()
+                .unwrap()
+                .browser_by_url
+                .insert(offer.url.clone(), clean.clone());
+            offer.browser = Some(clean);
+        }
+        if offer.resumes.is_none() {
+            offer.resumes = self.find_resume_hint(&offer.url);
+        }
+        let id = self.inbox.push(offer);
+        if let Some(saved) = self.inbox.get(&id) {
+            self.events.emit_pending_link(saved.to_pending_link());
+            self.events.reveal_window();
+        }
+    }
+
+    fn find_resume_hint(&self, url: &str) -> Option<LinkResumeHint> {
+        let g = self.state.lock().unwrap();
+        g.order
+            .iter()
+            .filter_map(|id| g.transfers.get(id))
+            .find_map(|tr| {
+                if let DownloadStateHeader::Http(h) = tr.header()
+                    && matches!(h.status, DownloadStatus::Error | DownloadStatus::Paused)
+                    && (h.url == url || h.requested_url.as_deref() == Some(url))
+                {
+                    Some(LinkResumeHint {
+                        id: h.id,
+                        file_name: h.file_name,
+                    })
+                } else {
+                    None
+                }
+            })
+    }
+
     pub fn offer_external_link(
         &self,
         url: String,
@@ -1580,50 +1720,15 @@ impl DownloadManager {
         from: Option<String>,
         signed_in_to: Option<String>,
     ) {
-        if let Some(ref b) = browser
-            && let Some(clean) = validate_browser_context(b)
-        {
-            self.state
-                .lock()
-                .unwrap()
-                .browser_by_url
-                .insert(url.clone(), clean);
-        }
-
-        // Check if this matches a failed/paused link awaiting relink
-        let resumes = {
-            let g = self.state.lock().unwrap();
-            g.order
-                .iter()
-                .filter_map(|id| g.transfers.get(id))
-                .find_map(|tr| {
-                    if let DownloadStateHeader::Http(h) = tr.header()
-                        && matches!(h.status, DownloadStatus::Error | DownloadStatus::Paused)
-                        && (h.url == url || h.requested_url.as_deref() == Some(url.as_str()))
-                    {
-                        Some(LinkResumeHint {
-                            id: h.id,
-                            file_name: h.file_name,
-                        })
-                    } else {
-                        None
-                    }
-                })
-        };
-
-        let id = self.inbox.push(Offer {
+        self.offer_prepared_link(Offer {
             id: Uuid::new_v4().to_string(),
             url,
             probe: None,
             from,
             signed_in_to,
-            resumes,
+            resumes: None,
             browser,
         });
-        if let Some(offer) = self.inbox.get(&id) {
-            self.events.emit_pending_link(offer.to_pending_link());
-            self.events.reveal_window();
-        }
     }
 
     pub fn take_pending_link(&self) -> Option<PendingLink> {
@@ -1638,17 +1743,9 @@ impl DownloadManager {
 
     pub fn handle_deep_link(&self, raw: &str) {
         if let Some(link) = accepted_link(raw) {
-            if let Ok(parsed) = url::Url::parse(&link)
-                && parsed.scheme().eq_ignore_ascii_case("velocity")
-                && let Some(target) = parsed
-                    .query_pairs()
-                    .find(|(k, _)| k == "url" || k == "link")
-                    .map(|(_, v)| v.into_owned())
-            {
-                self.offer_external_link(target, None, None, None);
-                return;
-            }
             self.offer_external_link(link, None, None, None);
+        } else if is_velocity_wake_uri(raw) {
+            self.events.reveal_window();
         }
     }
 }

@@ -108,17 +108,7 @@ pub async fn connect_bound_tcp(
     remote: SocketAddr,
 ) -> VResult<TcpStream> {
     if remote.ip().is_loopback() {
-        let sock = if remote.is_ipv6() {
-            TcpSocket::new_v6()?
-        } else {
-            TcpSocket::new_v4()?
-        };
-        if let Some(ip) = local_ip
-            && ip.is_ipv4() == remote.is_ipv4()
-        {
-            let _ = sock.bind(SocketAddr::new(ip, 0));
-        }
-        return Ok(sock.connect(remote).await?);
+        return Ok(TcpStream::connect(remote).await?);
     }
 
     let family = if remote.is_ipv6() {

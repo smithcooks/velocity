@@ -949,20 +949,28 @@ pub struct InitialState {
     pub start_minimized: Option<bool>,
 }
 
+fn default_cookie_path() -> String {
+    "/".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BrowserCookie {
     pub name: String,
     pub value: String,
     pub domain: String,
+    #[serde(default)]
     pub host_only: bool,
+    #[serde(default = "default_cookie_path")]
     pub path: String,
+    #[serde(default)]
     pub secure: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BrowserContext {
+    #[serde(default)]
     pub cookies: Vec<BrowserCookie>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub referer: Option<String>,

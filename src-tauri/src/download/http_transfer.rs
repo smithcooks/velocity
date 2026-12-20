@@ -254,7 +254,7 @@ impl HttpTransfer {
                 let _ = staging;
                 drop(g);
                 let me = self.clone();
-                tokio::spawn(async move {
+                crate::runtime::spawn(async move {
                     me.try_finish(units).await;
                 });
                 return;
@@ -318,13 +318,13 @@ impl HttpTransfer {
 
         for (stream_id, stream_rx) in to_spawn {
             let me = self.clone();
-            tokio::spawn(async move {
+            crate::runtime::spawn(async move {
                 me.worker_loop(run_id, stream_id, stream_rx).await;
             });
         }
 
         let me = self.clone();
-        tokio::spawn(async move {
+        crate::runtime::spawn(async move {
             let mut ticker = tokio::time::interval(std::time::Duration::from_millis(250));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut tick_count = 0u64;
@@ -571,7 +571,7 @@ impl HttpTransfer {
 
         for (sid, srx) in actions {
             let me = self.clone();
-            tokio::spawn(async move {
+            crate::runtime::spawn(async move {
                 me.worker_loop(run_id, sid, srx).await;
             });
         }
@@ -597,7 +597,7 @@ impl HttpTransfer {
         let file = self.file.clone();
         let host = self.host.clone();
         let dl_id = id.clone();
-        let res = tokio::task::spawn_blocking(move || {
+        let res = crate::runtime::spawn_blocking(move || {
             file.publish(&dest, expected_bytes, |candidate| {
                 host.before_publish(&dl_id, candidate);
                 Ok(())
@@ -1289,7 +1289,7 @@ impl HttpTransfer {
         let _ = disk_wait;
 
         let file = self.file.clone();
-        let write_res = tokio::task::spawn_blocking(move || file.write_at(abs_offset, &data)).await;
+        let write_res = crate::runtime::spawn_blocking(move || file.write_at(abs_offset, &data)).await;
 
         let (notifier, abort_loser) = {
             let mut g = self.inner.lock().unwrap();
@@ -1639,6 +1639,12 @@ impl TransferController for HttpTransfer {
         }
         // Caller must hold an `Arc<Self>`; resume via DownloadManager invokes `start()` directly,
         // or set status to Queued/Downloading.
+    }
+
+    fn set_queued_at(&self, queued_at: Option<i64>) {
+        let mut g = self.inner.lock().unwrap();
+        g.header.queued_at = queued_at;
+        g.seq += 1;
     }
 
     fn set_networks(&self, networks: Vec<DownloadNetwork>) {

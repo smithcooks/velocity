@@ -235,7 +235,7 @@ impl NzbTransfer {
                 let id = g.header.id.clone();
                 drop(g);
                 let me = self.clone();
-                tokio::spawn(async move {
+                crate::runtime::spawn(async move {
                     me.finish_nzb().await;
                 });
                 let _ = id;
@@ -263,13 +263,13 @@ impl NzbTransfer {
 
         for (sid, srx, is_backup) in to_spawn {
             let me = self.clone();
-            tokio::spawn(async move {
+            crate::runtime::spawn(async move {
                 me.worker_loop(run_id, sid, srx, is_backup).await;
             });
         }
 
         let me = self.clone();
-        tokio::spawn(async move {
+        crate::runtime::spawn(async move {
             let mut ticker = tokio::time::interval(std::time::Duration::from_millis(250));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut tick_count = 0u64;
@@ -481,7 +481,7 @@ impl NzbTransfer {
 
         for (sid, srx, is_backup) in to_spawn {
             let me = self.clone();
-            tokio::spawn(async move {
+            crate::runtime::spawn(async move {
                 me.worker_loop(run_id, sid, srx, is_backup).await;
             });
         }
@@ -717,7 +717,7 @@ impl NzbTransfer {
                         let part_offset = part.offset;
                         let part_data = part.data;
                         let part_size = part.file_size;
-                        match tokio::task::spawn_blocking(move || {
+                        match crate::runtime::spawn_blocking(move || {
                             writer.write(file_idx, part_offset, &part_data)
                         })
                         .await
@@ -1211,6 +1211,12 @@ impl TransferController for NzbTransfer {
             let acc = g.header.total_paused_ms.unwrap_or(0);
             g.header.total_paused_ms = Some(acc + (now - paused).max(0));
         }
+    }
+
+    fn set_queued_at(&self, queued_at: Option<i64>) {
+        let mut g = self.inner.lock().unwrap();
+        g.header.queued_at = queued_at;
+        g.seq += 1;
     }
 
     fn set_networks(&self, networks: Vec<DownloadNetwork>) {

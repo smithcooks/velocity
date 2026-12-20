@@ -272,6 +272,7 @@ pub trait TransferController: Send + Sync {
     fn pause(&self);
     fn cancel(&self);
     fn resume(&self);
+    fn set_queued_at(&self, queued_at: Option<i64>);
     fn set_networks(&self, networks: Vec<crate::types::DownloadNetwork>);
     fn system_resumed(&self);
     fn wake_networks(&self, ids: &[String]);
